@@ -42,7 +42,7 @@ const BOARD = (() => {
   const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
   const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
   const hkey = raw => crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  async function unlock(text, key) {
+  async function unlockBytes(text, key) {
     const d = JSON.parse(text), salt = b64(d.salt), iv = b64(d.iv), ct = b64(d.ct), tag = b64(d.tag);
     const base = await crypto.subtle.importKey("raw", te.encode(key), "PBKDF2", false, ["deriveBits"]);
     const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: d.rounds }, base, 512));
@@ -52,10 +52,11 @@ const BOARD = (() => {
     const n = Math.ceil(ct.length / 32), blocks = [];
     for (let i = 0; i < n; i++) blocks.push(crypto.subtle.sign("HMAC", ek, cat(iv, new Uint8Array([i >>> 24, (i >>> 16) & 255, (i >>> 8) & 255, i & 255]))));
     const ks = cat(...(await Promise.all(blocks)).map(b => new Uint8Array(b)));
-    return td.decode(ct.map((v, i) => v ^ ks[i]));
+    return ct.map((v, i) => v ^ ks[i]);
   }
+  const unlock = async (text, key) => td.decode(await unlockBytes(text, key));
   async function get(url) { const r = await fetch(url, { cache: "no-store" }); if (!r.ok) throw new Error(r.status); return r.text(); }
-  return { unlock, get, key: localStorage.getItem("board-key") };
+  return { unlock, unlockBytes, get, key: localStorage.getItem("board-key") };
 })();
 
 async function open_board(key) {
