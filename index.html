@@ -39,20 +39,42 @@ button{padding:12px;border-radius:12px;border:0;background:#23241f;color:#fff;fo
 // unlock them with the key the viewer typed once (kept in the browser). The lock is tools/board.py's.
 const BOARD = (() => {
   const te = new TextEncoder(), td = new TextDecoder();
-  const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  // A plain loop: Uint8Array.from with a callback walks a 20 MB string one character string at a time.
+  const b64 = s => { const a = atob(s), o = new Uint8Array(a.length); for (let i = 0; i < a.length; i++) o[i] = a.charCodeAt(i); return o; };
   const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
   const hkey = raw => crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const counter = (iv, i) => cat(iv, new Uint8Array([i >>> 24, (i >>> 16) & 255, (i >>> 8) & 255, i & 255]));
+  // The keystream: block i is HMAC(enc_key, iv + i as 4 bytes big-endian), from 0. PBKDF2-HMAC-SHA256 with one
+  // iteration, password enc_key and salt iv, is exactly blocks 1, 2, 3, ... joined: so block 0 by one sign and the
+  // rest by one native deriveBits (a promise a block ran Chromium out of call stack above 2 MB). If deriveBits
+  // refuses the length, HMAC blocks in batches, each written straight into the one array.
+  async function keystream(raw, iv, n) {
+    const ks = new Uint8Array(n * 32), ek = await hkey(raw);
+    ks.set(new Uint8Array(await crypto.subtle.sign("HMAC", ek, counter(iv, 0))), 0);
+    if (n < 2) return ks;
+    try {
+      const pk = await crypto.subtle.importKey("raw", raw, "PBKDF2", false, ["deriveBits"]);
+      ks.set(new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: iv, iterations: 1 }, pk, (n - 1) * 256)), 32);
+    } catch (e) {
+      for (let s = 1; s < n; s += 4096) {
+        const batch = [];
+        for (let i = s; i < Math.min(n, s + 4096); i++) batch.push(crypto.subtle.sign("HMAC", ek, counter(iv, i)));
+        const got = await Promise.all(batch);
+        for (let j = 0; j < got.length; j++) ks.set(new Uint8Array(got[j]), (s + j) * 32);
+      }
+    }
+    return ks;
+  }
   async function unlockBytes(text, key) {
     const d = JSON.parse(text), salt = b64(d.salt), iv = b64(d.iv), ct = b64(d.ct), tag = b64(d.tag);
     const base = await crypto.subtle.importKey("raw", te.encode(key), "PBKDF2", false, ["deriveBits"]);
     const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: d.rounds }, base, 512));
-    const ek = await hkey(bits.slice(0, 32)), mk = await hkey(bits.slice(32));
+    const mk = await hkey(bits.slice(32));
     const mac = new Uint8Array(await crypto.subtle.sign("HMAC", mk, cat(salt, iv, ct)));
     if (mac.length !== tag.length || mac.some((v, i) => v !== tag[i])) throw new Error("wrong key");
-    const n = Math.ceil(ct.length / 32), blocks = [];
-    for (let i = 0; i < n; i++) blocks.push(crypto.subtle.sign("HMAC", ek, cat(iv, new Uint8Array([i >>> 24, (i >>> 16) & 255, (i >>> 8) & 255, i & 255]))));
-    const ks = cat(...(await Promise.all(blocks)).map(b => new Uint8Array(b)));
-    return ct.map((v, i) => v ^ ks[i]);
+    const ks = await keystream(bits.slice(0, 32), iv, Math.ceil(ct.length / 32));
+    for (let i = 0; i < ct.length; i++) ct[i] ^= ks[i];   // in place: no second copy of the file
+    return ct;
   }
   const unlock = async (text, key) => td.decode(await unlockBytes(text, key));
   async function get(url) { const r = await fetch(url, { cache: "no-store" }); if (!r.ok) throw new Error(r.status); return r.text(); }
